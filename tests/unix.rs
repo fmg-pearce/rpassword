@@ -168,3 +168,34 @@ fn partial_setup_failure_restores_input_and_successful_cleanup_is_not_repeated()
     drop(backend);
     assert_eq!(super::safe_tcgetattr(slave.as_raw_fd()).unwrap().c_lflag, original.c_lflag);
 }
+
+#[test]
+fn storage_panic_restores_terminal_during_unwinding() {
+    if !crate::test_process::isolated(
+        "unix::tests::storage_panic_restores_terminal_during_unwinding", false,
+    ) { return; }
+    use crate::{FeedbackState, PasswordFeedback, RawPasswordInput, restoration_tests::panicking_buffer};
+    use std::{cell::RefCell, io::Write, os::fd::AsRawFd, rc::Rc};
+
+    let (mut backend, mut master, slave, original) = terminal();
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let buffer = panicking_buffer(events.clone());
+    let observed = slave.try_clone().unwrap();
+    let injecting = &mut master;
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        backend.apply_terminal_configuration().unwrap();
+        let changed = super::safe_tcgetattr(observed.as_raw_fd()).unwrap();
+        assert_eq!(changed.c_lflag & (libc::ECHO | libc::ICANON | libc::ISIG), 0);
+        injecting.write_all(b"p").unwrap();
+        let state = FeedbackState::with_buffer(PasswordFeedback::Hide, true, buffer);
+        let _ = backend.read_password_into(state, None);
+    })).expect_err("Storage panics must propagate through the native backend");
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"intentional password buffer growth panic"));
+    assert_eq!(*events.borrow(), ["wipe"]);
+    let after = super::safe_tcgetattr(slave.as_raw_fd()).unwrap();
+    assert_eq!((after.c_iflag, after.c_oflag, after.c_cflag, after.c_lflag),
+        (original.c_iflag, original.c_oflag, original.c_cflag, original.c_lflag));
+    assert_eq!(after.c_cc, original.c_cc);
+    assert_eq!(unsafe { libc::cfgetispeed(&after) }, unsafe { libc::cfgetispeed(&original) });
+    assert_eq!(unsafe { libc::cfgetospeed(&after) }, unsafe { libc::cfgetospeed(&original) });
+}

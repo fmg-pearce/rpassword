@@ -52,6 +52,7 @@ impl RawPasswordInput for Input {
 /// Observe the custom storage cleanup policy while the allocation is still owned.
 struct Buffer {
     bytes: Vec<u8>,
+    panic_on_push: bool,
     events: Rc<RefCell<Vec<&'static str>>>,
 }
 
@@ -65,7 +66,9 @@ impl Drop for Buffer {
 
 impl PasswordBuffer for Buffer {
     fn push(&mut self, character: char) -> io::Result<()> {
-        PasswordBuffer::push(&mut self.bytes, character)
+        PasswordBuffer::push(&mut self.bytes, character)?;
+        if self.panic_on_push { panic!("intentional password buffer growth panic"); }
+        Ok(())
     }
     fn with_str<Output>(&self, operation: impl FnOnce(&str) -> Output) -> io::Result<Output> {
         self.bytes.with_str(operation)
@@ -83,7 +86,7 @@ fn successful_input_is_released_only_after_restoration_succeeds() {
     for fail_restore in [false, true] {
         let events = Rc::new(RefCell::new(Vec::new()));
         let mut input = Input::new(Failure::None, fail_restore, events.clone());
-        let buffer = Buffer { bytes: Vec::new(), events: events.clone() };
+        let buffer = Buffer { bytes: Vec::new(), panic_on_push: false, events: events.clone() };
         let state = FeedbackState::with_buffer(PasswordFeedback::Hide, true, buffer);
         let result = input.read_password_into(state, Some("Password: "));
         if fail_restore {
@@ -110,7 +113,7 @@ fn read_prompt_and_partial_setup_errors_still_attempt_restoration() {
         for fail_restore in [false, true] {
             let events = Rc::new(RefCell::new(Vec::new()));
             let mut input = Input::new(failure, fail_restore, events.clone());
-            let buffer = Buffer { bytes: Vec::new(), events: events.clone() };
+            let buffer = Buffer { bytes: Vec::new(), panic_on_push: false, events: events.clone() };
             let state = FeedbackState::with_buffer(PasswordFeedback::Hide, true, buffer);
             let error = input.read_password_into(state, Some("Password: "))
                 .err().expect("Failed reads must not return input");
@@ -127,4 +130,23 @@ fn legacy_string_reads_also_propagate_restoration_failure() {
     let error = input.read_password(PasswordFeedback::Hide).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(*events.borrow(), ["restore"]);
+}
+
+/// Panic after appending real input so Drop must wipe populated storage.
+pub(crate) fn panicking_buffer(events: Rc<RefCell<Vec<&'static str>>>) -> impl PasswordBuffer {
+    Buffer { bytes: Vec::new(), panic_on_push: true, events }
+}
+
+#[test]
+fn storage_panic_wipes_populated_buffer_without_becoming_an_io_error() {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut input = Input::new(Failure::None, false, events.clone());
+    let state = FeedbackState::with_buffer(PasswordFeedback::Hide, true, panicking_buffer(events.clone()));
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = input.read_password_into(state, None);
+    })).expect_err("Storage panics must propagate");
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"intentional password buffer growth panic"));
+    // Buffer::drop checks the live allocation after wiping it. The mock backend
+    // has no Drop cleanup: this also proves the explicit restore was bypassed.
+    assert_eq!(*events.borrow(), ["wipe"]);
 }
