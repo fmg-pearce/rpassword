@@ -135,3 +135,126 @@ fn console_restores_modes_for_success_errors_and_unwinding() {
         }
     }
 }
+
+#[test]
+fn restoration_errors_attempt_both_handles_and_drop_retries_pending_cleanup() {
+    if !crate::test_process::isolated(
+        "windows::tests::restoration_errors_attempt_both_handles_and_drop_retries_pending_cleanup", true,
+    ) { return; }
+    use crate::RawPasswordInput;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE;
+    use windows_sys::Win32::System::Console::ENABLE_WRAP_AT_EOL_OUTPUT;
+
+    for fail_input in [true, false] {
+        let input = super::open_file_or_console("CONIN$").unwrap();
+        let output = super::open_file_or_console("CONOUT$").unwrap();
+        let input_observer = input.try_clone().unwrap();
+        let output_observer = output.try_clone().unwrap();
+        let input_mode = super::get_console_mode(input.as_raw_handle()).unwrap();
+        let output_mode = super::get_console_mode(output.as_raw_handle()).unwrap();
+        let mut backend = super::RawModeInput {
+            input: super::WindowsInput::Console(input), input_mode,
+            output: super::WindowsOutput::Console(output), output_mode,
+            configured: false,
+        };
+        backend.apply_terminal_configuration().unwrap();
+        super::set_console_mode(output_observer.as_raw_handle(), output_mode ^ ENABLE_WRAP_AT_EOL_OUTPUT).unwrap();
+        // A valid owned file handle is not a console. SetConsoleMode therefore
+        // fails deterministically, without manufacturing invalid OwnedHandles.
+        let saved_input = if fail_input {
+            let broken = tempfile::tempfile().unwrap().into();
+            Some(std::mem::replace(&mut backend.input, super::WindowsInput::Console(broken)))
+        } else { None };
+        let saved_output = if !fail_input {
+            let broken = tempfile::tempfile().unwrap().into();
+            Some(std::mem::replace(&mut backend.output, super::WindowsOutput::Console(broken)))
+        } else { None };
+        assert_eq!(backend.restore().unwrap_err().raw_os_error(), Some(ERROR_INVALID_HANDLE as i32));
+        assert!(backend.configured);
+        if fail_input {
+            assert_eq!(super::get_console_mode(output_observer.as_raw_handle()).unwrap(), output_mode);
+        } else {
+            assert_eq!(super::get_console_mode(input_observer.as_raw_handle()).unwrap(), input_mode);
+        }
+        assert_eq!(backend.send_signal_sigint().unwrap_err().raw_os_error(), Some(ERROR_INVALID_HANDLE as i32));
+        if let Some(input) = saved_input { backend.input = input; }
+        if let Some(output) = saved_output { backend.output = output; }
+        drop(backend);
+        assert_eq!(super::get_console_mode(input_observer.as_raw_handle()).unwrap(), input_mode);
+        assert_eq!(super::get_console_mode(output_observer.as_raw_handle()).unwrap(), output_mode);
+    }
+}
+
+#[test]
+fn successful_restoration_clears_pending_cleanup() {
+    if !crate::test_process::isolated(
+        "windows::tests::successful_restoration_clears_pending_cleanup", true,
+    ) { return; }
+    use crate::RawPasswordInput;
+    use std::os::windows::io::AsRawHandle;
+    let input = super::open_file_or_console("CONIN$").unwrap();
+    let output = super::open_file_or_console("CONOUT$").unwrap();
+    let input_mode = super::get_console_mode(input.as_raw_handle()).unwrap();
+    let output_mode = super::get_console_mode(output.as_raw_handle()).unwrap();
+    let mut backend = super::RawModeInput {
+        input: super::WindowsInput::Console(input), input_mode,
+        output: super::WindowsOutput::Console(output), output_mode,
+        configured: false,
+    };
+    backend.apply_terminal_configuration().unwrap();
+    backend.restore().unwrap();
+    assert!(!backend.configured);
+    // A second call and Drop must skip OS cleanup after explicit success.
+    backend.input = super::WindowsInput::Console(tempfile::tempfile().unwrap().into());
+    backend.output = super::WindowsOutput::Console(tempfile::tempfile().unwrap().into());
+    backend.restore().unwrap();
+}
+
+#[test]
+fn storage_panic_restores_console_during_unwinding() {
+    if !crate::test_process::isolated(
+        "windows::tests::storage_panic_restores_console_during_unwinding", true,
+    ) { return; }
+    use crate::{FeedbackState, PasswordFeedback, RawPasswordInput, restoration_tests::panicking_buffer};
+    use std::{cell::RefCell, os::windows::io::AsRawHandle, rc::Rc};
+    use windows_sys::Win32::System::Console::{
+        ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_WRAP_AT_EOL_OUTPUT,
+        INPUT_RECORD, INPUT_RECORD_0, KEY_EVENT, KEY_EVENT_RECORD, KEY_EVENT_RECORD_0, WriteConsoleInputW,
+    };
+
+    let input = super::open_file_or_console("CONIN$").unwrap();
+    let output = super::open_file_or_console("CONOUT$").unwrap();
+    let cooked = ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT;
+    super::set_console_mode(input.as_raw_handle(), super::get_console_mode(input.as_raw_handle()).unwrap() | cooked).unwrap();
+    let original_input = super::get_console_mode(input.as_raw_handle()).unwrap();
+    let original_output = super::get_console_mode(output.as_raw_handle()).unwrap();
+    let config = ConfigBuilder::new().build();
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let buffer = panicking_buffer(events.clone());
+    let observing = output.try_clone().unwrap();
+    let injecting = input.try_clone().unwrap();
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let mut backend = super::RawModeInput::new(config).unwrap();
+        backend.apply_terminal_configuration().unwrap();
+        assert_eq!(super::get_console_mode(injecting.as_raw_handle()).unwrap() & cooked, 0);
+        let record = INPUT_RECORD {
+            EventType: KEY_EVENT as u16,
+            Event: INPUT_RECORD_0 { KeyEvent: KEY_EVENT_RECORD {
+                bKeyDown: 1, wRepeatCount: 1, wVirtualKeyCode: 0, wVirtualScanCode: 0,
+                uChar: KEY_EVENT_RECORD_0 { UnicodeChar: u16::from(b'p') }, dwControlKeyState: 0,
+            } },
+        };
+        let mut written = 0;
+        assert_ne!(unsafe { WriteConsoleInputW(injecting.as_raw_handle(), &record, 1, &mut written) }, 0);
+        assert_eq!(written, 1);
+        // Dirty output too: Drop must restore both handles during unwinding.
+        super::set_console_mode(observing.as_raw_handle(), original_output ^ ENABLE_WRAP_AT_EOL_OUTPUT).unwrap();
+        let state = FeedbackState::with_buffer(PasswordFeedback::Hide, true, buffer);
+        let _ = backend.read_password_into(state, None);
+    })).expect_err("Storage panics must propagate through the native backend");
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"intentional password buffer growth panic"));
+    assert_eq!(*events.borrow(), ["wipe"]);
+    assert_eq!(super::get_console_mode(input.as_raw_handle()).unwrap(), original_input);
+    assert_eq!(super::get_console_mode(output.as_raw_handle()).unwrap(), original_output);
+}
