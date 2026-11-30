@@ -75,6 +75,10 @@ buffer is dropped through its cleanup policy. Both terminal handles are attempte
 even if restoring the first fails. Drop retries pending restoration after errors
 and during unwinding; successful explicit restoration avoids redundant cleanup.
 
+During panic unwinding, restoration is best-effort: Drop cannot report cleanup
+errors to the caller. Panics are not caught or converted into I/O errors.
+Aborting the process does not run Drop or attempt restoration.
+
 Keyboard Ctrl-C clears accumulated input before restoring modes and raising the
 platform interrupt. If restoration fails, the read returns that error without
 raising the interrupt. Caller-provided buffer types retain responsibility for

@@ -292,6 +292,9 @@ pub fn prompt_password_from_bufread(
 /// pending cleanup on failure or unwinding. Keyboard Ctrl-C clears the buffer and restores
 /// terminal modes before raising the platform interrupt. If restoration fails, the error
 /// is returned without raising the interrupt.
+/// During panic unwinding, Drop attempts best-effort restoration but cannot report
+/// cleanup failures. Panics are not caught or converted into I/O errors. Process
+/// abort does not run Drop or attempt restoration.
 /// Native byte input must be valid UTF-8. Malformed or incomplete characters
 /// return `ErrorKind::InvalidData`, dropping accumulated input through its buffer
 /// cleanup policy. EOF between complete characters may return accumulated input.
@@ -329,7 +332,10 @@ pub fn prompt_password_into<Buffer: PasswordBuffer>(
 /// Native byte input rejects malformed or incomplete UTF-8 with
 /// `ErrorKind::InvalidData`. EOF between complete characters may return input.
 /// On native Unix and Windows, restoration failures return an error instead of
-/// a password. Drop retains best-effort cleanup for failures and unwinding.
+/// a password. Drop retries pending cleanup after failures. During panic unwinding,
+/// restoration is best-effort and cleanup failures cannot be reported. Panics are
+/// not caught or converted into I/O errors; process abort does not run Drop or
+/// attempt restoration.
 pub fn read_password_with_config(config: Config) -> std::io::Result<String> {
     let password_feedback = config.password_feedback;
     let mut raw_mode_input = RawModeInput::new(config)?;
